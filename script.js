@@ -6,7 +6,7 @@
 const SIGNALING_SERVER =
   window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
     ? "http://localhost:3000"
-    : "https://YOUR_RENDER_APP.onrender.com"; // <── replace with your Render URL
+    : "https://smeets-be.onrender.com/"; // <── replace with your Render URL
 
 const ICE_SERVERS = {
   iceServers: [
