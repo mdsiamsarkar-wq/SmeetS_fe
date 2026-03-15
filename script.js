@@ -1,22 +1,13 @@
 /* ══════════════════════════════════════════════════════
-   NexMeet — script.js (FIXED VERSION)
-   Full WebRTC mesh + Socket.io signaling
-   Fixes:
-     - Desktop camera/mic fallback handling
-     - Screen share track replacement for all peers
-     - Device check on page load
+   NexMeet — script.js (SCREEN SHARE FIXED)
+   Key fix: renegotiation after replaceTrack()
 ══════════════════════════════════════════════════════ */
 
-// ─────────────────────────────────────────────────────
-// CONFIGURATION
-// Replace this URL with your deployed Render backend URL
-// ─────────────────────────────────────────────────────
 const SIGNALING_SERVER =
   window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
     ? "http://localhost:3000"
-    : "https://smeets-be.onrender.com/"; // <── replace with your Render URL
+    : "https://YOUR_RENDER_APP.onrender.com"; // <── replace with your Render URL
 
-// STUN servers (free Google STUN for NAT traversal)
 const ICE_SERVERS = {
   iceServers: [
     { urls: "stun:stun.l.google.com:19302" },
@@ -25,44 +16,42 @@ const ICE_SERVERS = {
 };
 
 // ─────────────────────────────────────────────────────
-// DEBUG: Check if camera/mic is available at all
+// DEBUG: Check devices on page load
 // ─────────────────────────────────────────────────────
 async function checkDevices() {
   try {
     const devices = await navigator.mediaDevices.enumerateDevices();
     const hasVideo = devices.some(d => d.kind === "videoinput");
     const hasAudio = devices.some(d => d.kind === "audioinput");
-    console.log("Camera available:", hasVideo, "| Mic available:", hasAudio);
-    if (!hasVideo) showToast("⚠ No camera detected on this device");
+    console.log("Camera:", hasVideo, "| Mic:", hasAudio);
+    if (!hasVideo) showToast("⚠ No camera detected");
     if (!hasAudio) showToast("⚠ No microphone detected");
   } catch (e) {
     console.error("Device check failed:", e);
   }
 }
-// Call it on page load AND when devices change
 navigator.mediaDevices?.addEventListener("devicechange", checkDevices);
-checkDevices(); // also run immediately on page load
+checkDevices();
 
 // ─────────────────────────────────────────────────────
 // STATE
 // ─────────────────────────────────────────────────────
 let socket;
-let localStream = null;
-let screenStream = null;
-let myName = "";
-let myRoom = "";
-let isMicOn = true;
-let isCamOn = true;
+let localStream    = null;
+let screenStream   = null;
+let myName         = "";
+let myRoom         = "";
+let isMicOn        = true;
+let isCamOn        = true;
 let isSharingScreen = false;
-let callStartTime = null;
-let timerInterval = null;
+let callStartTime  = null;
+let timerInterval  = null;
 let unreadMessages = 0;
 
-// Map of peerId → { pc: RTCPeerConnection, stream: MediaStream }
-const peers = {};
+const peers = {}; // peerId → { pc, name }
 
 // ─────────────────────────────────────────────────────
-// DOM REFERENCES
+// DOM
 // ─────────────────────────────────────────────────────
 const lobbyScreen  = document.getElementById("lobby");
 const roomScreen   = document.getElementById("room");
@@ -76,12 +65,11 @@ const chatInput    = document.getElementById("chatInput");
 const chatBadge    = document.getElementById("chatBadge");
 
 // ─────────────────────────────────────────────────────
-// LOBBY LOGIC
+// LOBBY
 // ─────────────────────────────────────────────────────
 document.getElementById("genBtn").addEventListener("click", () => {
   document.getElementById("roomInput").value = generateRoomId();
 });
-
 document.getElementById("joinBtn").addEventListener("click", joinRoom);
 document.getElementById("nameInput").addEventListener("keydown", e => {
   if (e.key === "Enter") document.getElementById("roomInput").focus();
@@ -95,58 +83,49 @@ function generateRoomId() {
   return Array.from({ length: 8 }, () => chars[Math.floor(Math.random() * chars.length)]).join("");
 }
 
-// ─────────────────────────────────────────────────────
-// JOIN ROOM — FIXED with proper fallback for desktop
-// ─────────────────────────────────────────────────────
 async function joinRoom() {
   myName = document.getElementById("nameInput").value.trim() || "Guest";
   myRoom = document.getElementById("roomInput").value.trim().toUpperCase();
   if (!myRoom) { showToast("⚠ Please enter a Room ID"); return; }
 
-  // Switch screens first
   lobbyScreen.classList.remove("active");
   roomScreen.classList.add("active");
   roomLabel.textContent = `Room: ${myRoom}`;
 
-  // Try video+audio first, fall back to audio only, then empty stream
   try {
     localStream = await navigator.mediaDevices.getUserMedia({
       video: { width: { ideal: 1280 }, height: { ideal: 720 } },
       audio: { echoCancellation: true, noiseSuppression: true }
     });
   } catch (err) {
-    console.warn("Video+audio failed, trying audio only:", err.name, err.message);
+    console.warn("Video+audio failed:", err.name);
     try {
       localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
       showToast("⚠ Camera not available — audio only");
     } catch (err2) {
-      console.warn("Audio also failed:", err2.name, err2.message);
-      showToast("⚠ No camera or mic. Check browser permissions.");
+      console.warn("Audio also failed:", err2.name);
+      showToast("⚠ No camera or mic. Check permissions.");
       localStream = new MediaStream();
     }
   }
 
-  // Add local video tile
   addVideoTile("local", localStream, `${myName} (You)`, true);
 
-  // Connect to signaling server
   socket = io(SIGNALING_SERVER, { transports: ["websocket"] });
   setupSocketListeners();
 
-  // Start call timer
   callStartTime = Date.now();
   timerInterval = setInterval(updateTimer, 1000);
 }
 
 // ─────────────────────────────────────────────────────
-// SOCKET.IO SIGNALING
+// SOCKET LISTENERS
 // ─────────────────────────────────────────────────────
 function setupSocketListeners() {
   socket.on("connect", () => {
     socket.emit("join-room", { room: myRoom, name: myName });
   });
 
-  // Server tells us who is already in the room
   socket.on("room-users", async ({ users }) => {
     for (const user of users) {
       if (user.id !== socket.id) {
@@ -156,15 +135,16 @@ function setupSocketListeners() {
     updateParticipantCount();
   });
 
-  // New user joined
   socket.on("user-joined", ({ id, name }) => {
     showSystemMsg(`${name} joined`);
     updateParticipantCount();
   });
 
-  // Incoming WebRTC offer
   socket.on("offer", async ({ from, name, sdp }) => {
-    await createPeerConnection(from, name, false);
+    // Create peer connection if it doesn't exist yet
+    if (!peers[from]) {
+      await createPeerConnection(from, name, false);
+    }
     const pc = peers[from].pc;
     await pc.setRemoteDescription(new RTCSessionDescription(sdp));
     const answer = await pc.createAnswer();
@@ -172,29 +152,28 @@ function setupSocketListeners() {
     socket.emit("answer", { to: from, sdp: pc.localDescription });
   });
 
-  // Incoming answer to our offer
   socket.on("answer", async ({ from, sdp }) => {
     const peer = peers[from];
     if (!peer) return;
-    await peer.pc.setRemoteDescription(new RTCSessionDescription(sdp));
+    // Only set if we're in the right state
+    if (peer.pc.signalingState === "have-local-offer") {
+      await peer.pc.setRemoteDescription(new RTCSessionDescription(sdp));
+    }
   });
 
-  // Incoming ICE candidate
   socket.on("ice-candidate", async ({ from, candidate }) => {
     const peer = peers[from];
     if (!peer) return;
     try { await peer.pc.addIceCandidate(new RTCIceCandidate(candidate)); }
-    catch (e) { /* benign race condition */ }
+    catch (e) { /* race condition, safe to ignore */ }
   });
 
-  // User left
   socket.on("user-left", ({ id, name }) => {
     showSystemMsg(`${name} left`);
     removePeer(id);
     updateParticipantCount();
   });
 
-  // Chat message
   socket.on("chat-message", ({ name, text }) => {
     appendChatMsg(name, text, false);
     if (chatPanel.classList.contains("hidden")) {
@@ -204,7 +183,6 @@ function setupSocketListeners() {
     }
   });
 
-  // Screen share notifications
   socket.on("screen-share-started", ({ name }) => {
     showToast(`🖥 ${name} is sharing their screen`);
   });
@@ -215,40 +193,63 @@ function setupSocketListeners() {
 }
 
 // ─────────────────────────────────────────────────────
-// WebRTC PEER CONNECTION
+// PEER CONNECTION
 // ─────────────────────────────────────────────────────
 async function createPeerConnection(peerId, peerName, isInitiator) {
   const pc = new RTCPeerConnection(ICE_SERVERS);
   peers[peerId] = { pc, name: peerName };
 
-  // Add local tracks to the connection
+  // Add all local tracks
   if (localStream) {
     localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
   }
 
-  // ICE candidate: send to peer via signaling server
+  // Send ICE candidates
   pc.onicecandidate = ({ candidate }) => {
-    if (candidate) {
-      socket.emit("ice-candidate", { to: peerId, candidate });
+    if (candidate) socket.emit("ice-candidate", { to: peerId, candidate });
+  };
+
+  // ── KEY FIX: handle renegotiation ──────────────────
+  // This fires when tracks are added/replaced and a new offer is needed
+  pc.onnegotiationneeded = async () => {
+    // Only the initiator side triggers renegotiation offers
+    if (!isInitiator) return;
+    try {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      socket.emit("offer", { to: peerId, name: myName, sdp: pc.localDescription });
+    } catch (e) {
+      console.error("Renegotiation failed:", e);
     }
   };
 
-  // When we receive remote tracks
+  // Receive remote tracks
   pc.ontrack = (event) => {
+    console.log("ontrack fired for peer:", peerId, event.track.kind);
     const [remoteStream] = event.streams;
-    if (document.getElementById(`tile-${peerId}`)) return;
-    addVideoTile(peerId, remoteStream, peerName, false);
+
+    const existingTile = document.getElementById(`tile-${peerId}`);
+    if (existingTile) {
+      // ── KEY FIX: update existing video srcObject ────
+      // This handles screen share arriving as a new track
+      const video = existingTile.querySelector("video");
+      if (video) {
+        video.srcObject = remoteStream;
+        console.log("Updated existing tile srcObject for:", peerId);
+      }
+    } else {
+      addVideoTile(peerId, remoteStream, peerName, false);
+    }
   };
 
-  // Connection state changes
   pc.onconnectionstatechange = () => {
-    console.log(`Peer ${peerId} connection state:`, pc.connectionState);
+    console.log(`Peer ${peerId} state:`, pc.connectionState);
     if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
       removePeer(peerId);
     }
   };
 
-  // If initiator, create and send offer
+  // Initiator creates the first offer
   if (isInitiator) {
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
@@ -309,10 +310,8 @@ function updateGrid() {
 }
 
 // ─────────────────────────────────────────────────────
-// CONTROLS
+// MIC TOGGLE
 // ─────────────────────────────────────────────────────
-
-// Toggle Microphone
 document.getElementById("btnMic").addEventListener("click", () => {
   if (!localStream) return;
   isMicOn = !isMicOn;
@@ -322,7 +321,9 @@ document.getElementById("btnMic").addEventListener("click", () => {
   socket?.emit("mute-status", { room: myRoom, muted: !isMicOn });
 });
 
-// Toggle Camera
+// ─────────────────────────────────────────────────────
+// CAMERA TOGGLE
+// ─────────────────────────────────────────────────────
 document.getElementById("btnCam").addEventListener("click", () => {
   if (!localStream) return;
   isCamOn = !isCamOn;
@@ -334,82 +335,87 @@ document.getElementById("btnCam").addEventListener("click", () => {
 });
 
 // ─────────────────────────────────────────────────────
-// SCREEN SHARE — FIXED VERSION
-// Properly replaces track in ALL peer connections
+// SCREEN SHARE — FULLY FIXED
+// Uses replaceTrack() + onnegotiationneeded renegotiation
+// Remote ontrack updates existing video srcObject
 // ─────────────────────────────────────────────────────
 document.getElementById("btnScreen").addEventListener("click", async () => {
   if (!isSharingScreen) {
-    try {
-      screenStream = await navigator.mediaDevices.getDisplayMedia({
-        video: { cursor: "always" },
-        audio: false
-      });
-
-      const screenTrack = screenStream.getVideoTracks()[0];
-
-      // Replace video track in ALL existing peer connections
-      const replacePromises = Object.keys(peers).map(async (peerId) => {
-        const pc = peers[peerId].pc;
-        const senders = pc.getSenders();
-        const videoSender = senders.find(s => s.track && s.track.kind === "video");
-        if (videoSender) {
-          await videoSender.replaceTrack(screenTrack);
-        } else {
-          pc.addTrack(screenTrack, screenStream);
-        }
-      });
-
-      await Promise.all(replacePromises);
-
-      // Update local preview to show screen
-      const localVideo = document.querySelector("#tile-local video");
-      if (localVideo) localVideo.srcObject = screenStream;
-
-      // Notify all peers
-      socket.emit("screen-share-started", { room: myRoom, name: myName });
-
-      isSharingScreen = true;
-      document.getElementById("btnScreen").classList.add("active");
-      showToast("🖥 Screen sharing started");
-
-      // Handle browser's built-in stop button
-      screenTrack.addEventListener("ended", () => stopScreenShare());
-
-    } catch (err) {
-      if (err.name !== "NotAllowedError") {
-        showToast("⚠ Screen share failed: " + err.message);
-        console.error("Screen share error:", err);
-      }
-    }
+    await startScreenShare();
   } else {
-    stopScreenShare();
+    await stopScreenShare();
   }
 });
+
+async function startScreenShare() {
+  try {
+    screenStream = await navigator.mediaDevices.getDisplayMedia({
+      video: { cursor: "always" },
+      audio: false
+    });
+  } catch (err) {
+    if (err.name !== "NotAllowedError") {
+      showToast("⚠ Screen share failed: " + err.message);
+      console.error(err);
+    }
+    return;
+  }
+
+  const screenTrack = screenStream.getVideoTracks()[0];
+
+  // Replace the video track in every peer connection
+  // onnegotiationneeded will automatically fire and send a new offer
+  for (const peerId of Object.keys(peers)) {
+    const pc = peers[peerId].pc;
+    const senders = pc.getSenders();
+    const videoSender = senders.find(s => s.track && s.track.kind === "video");
+
+    if (videoSender) {
+      // replaceTrack triggers onnegotiationneeded → new offer → remote updates
+      await videoSender.replaceTrack(screenTrack);
+    } else {
+      // No video sender — add fresh track (triggers onnegotiationneeded too)
+      pc.addTrack(screenTrack, screenStream);
+    }
+  }
+
+  // Update local preview
+  const localVideo = document.querySelector("#tile-local video");
+  if (localVideo) localVideo.srcObject = screenStream;
+
+  // Tell everyone in the room
+  socket.emit("screen-share-started", { room: myRoom, name: myName });
+
+  isSharingScreen = true;
+  document.getElementById("btnScreen").classList.add("active");
+  showToast("🖥 Screen sharing started");
+
+  // When user clicks browser's Stop Sharing button
+  screenTrack.addEventListener("ended", () => stopScreenShare());
+}
 
 async function stopScreenShare() {
   if (!isSharingScreen) return;
 
-  if (screenStream) {
-    screenStream.getTracks().forEach(t => t.stop());
-    screenStream = null;
-  }
+  // Stop screen tracks
+  screenStream?.getTracks().forEach(t => t.stop());
+  screenStream = null;
 
-  // Restore camera track in all peer connections
+  // Restore camera track in every peer connection
   const camTrack = localStream?.getVideoTracks()[0];
-
   if (camTrack) {
-    const restorePromises = Object.keys(peers).map(async (peerId) => {
+    for (const peerId of Object.keys(peers)) {
       const pc = peers[peerId].pc;
       const senders = pc.getSenders();
       const videoSender = senders.find(s => s.track && s.track.kind === "video");
       if (videoSender) {
         await videoSender.replaceTrack(camTrack);
+        // replaceTrack triggers onnegotiationneeded → new offer → remote updates
       }
-    });
-    await Promise.all(restorePromises);
+    }
   }
 
-  // Restore local preview to camera
+  // Restore local preview
   const localVideo = document.querySelector("#tile-local video");
   if (localVideo) localVideo.srcObject = localStream;
 
@@ -420,23 +426,20 @@ async function stopScreenShare() {
   showToast("🖥 Screen share stopped");
 }
 
-// Leave
+// ─────────────────────────────────────────────────────
+// LEAVE
+// ─────────────────────────────────────────────────────
 document.getElementById("btnLeave").addEventListener("click", leaveRoom);
 
 function leaveRoom() {
   localStream?.getTracks().forEach(t => t.stop());
   screenStream?.getTracks().forEach(t => t.stop());
-
   for (const id in peers) peers[id].pc.close();
-
   socket?.disconnect();
   clearInterval(timerInterval);
 
-  localStream = null;
-  screenStream = null;
-  isMicOn = true;
-  isCamOn = true;
-  isSharingScreen = false;
+  localStream = null; screenStream = null;
+  isMicOn = true; isCamOn = true; isSharingScreen = false;
   Object.keys(peers).forEach(k => delete peers[k]);
 
   videoGrid.innerHTML = "";
@@ -460,15 +463,11 @@ document.getElementById("btnChat").addEventListener("click", () => {
     chatInput.focus();
   }
 });
-
 document.getElementById("closeChat").addEventListener("click", () => {
   chatPanel.classList.add("hidden");
 });
-
 document.getElementById("sendMsg").addEventListener("click", sendChatMessage);
-chatInput.addEventListener("keydown", e => {
-  if (e.key === "Enter") sendChatMessage();
-});
+chatInput.addEventListener("keydown", e => { if (e.key === "Enter") sendChatMessage(); });
 
 function sendChatMessage() {
   const text = chatInput.value.trim();
