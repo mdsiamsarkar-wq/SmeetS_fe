@@ -1,17 +1,20 @@
 /* ══════════════════════════════════════════════════════
-   NexMeet — script.js
+   NexMeet — script.js (FIXED VERSION)
    Full WebRTC mesh + Socket.io signaling
+   Fixes:
+     - Desktop camera/mic fallback handling
+     - Screen share track replacement for all peers
+     - Device check on page load
 ══════════════════════════════════════════════════════ */
 
 // ─────────────────────────────────────────────────────
 // CONFIGURATION
 // Replace this URL with your deployed Render backend URL
-// when you deploy. For local testing, keep it as-is.
 // ─────────────────────────────────────────────────────
 const SIGNALING_SERVER =
   window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
     ? "http://localhost:3000"
-    : "https://smeets-be.onrender.com/"; // <── replace after deploy
+    : "https://smeets-be.onrender.com/"; // <── replace with your Render URL
 
 // STUN servers (free Google STUN for NAT traversal)
 const ICE_SERVERS = {
@@ -20,6 +23,25 @@ const ICE_SERVERS = {
     { urls: "stun:stun1.l.google.com:19302" },
   ],
 };
+
+// ─────────────────────────────────────────────────────
+// DEBUG: Check if camera/mic is available at all
+// ─────────────────────────────────────────────────────
+async function checkDevices() {
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const hasVideo = devices.some(d => d.kind === "videoinput");
+    const hasAudio = devices.some(d => d.kind === "audioinput");
+    console.log("Camera available:", hasVideo, "| Mic available:", hasAudio);
+    if (!hasVideo) showToast("⚠ No camera detected on this device");
+    if (!hasAudio) showToast("⚠ No microphone detected");
+  } catch (e) {
+    console.error("Device check failed:", e);
+  }
+}
+// Call it on page load AND when devices change
+navigator.mediaDevices?.addEventListener("devicechange", checkDevices);
+checkDevices(); // also run immediately on page load
 
 // ─────────────────────────────────────────────────────
 // STATE
@@ -42,16 +64,16 @@ const peers = {};
 // ─────────────────────────────────────────────────────
 // DOM REFERENCES
 // ─────────────────────────────────────────────────────
-const lobbyScreen = document.getElementById("lobby");
-const roomScreen  = document.getElementById("room");
-const videoGrid   = document.getElementById("videoGrid");
-const roomLabel   = document.getElementById("roomLabel");
-const timerEl     = document.getElementById("callTimer");
-const peerCountEl = document.getElementById("participantCount");
-const chatPanel   = document.getElementById("chatPanel");
-const chatMessages= document.getElementById("chatMessages");
-const chatInput   = document.getElementById("chatInput");
-const chatBadge   = document.getElementById("chatBadge");
+const lobbyScreen  = document.getElementById("lobby");
+const roomScreen   = document.getElementById("room");
+const videoGrid    = document.getElementById("videoGrid");
+const roomLabel    = document.getElementById("roomLabel");
+const timerEl      = document.getElementById("callTimer");
+const peerCountEl  = document.getElementById("participantCount");
+const chatPanel    = document.getElementById("chatPanel");
+const chatMessages = document.getElementById("chatMessages");
+const chatInput    = document.getElementById("chatInput");
+const chatBadge    = document.getElementById("chatBadge");
 
 // ─────────────────────────────────────────────────────
 // LOBBY LOGIC
@@ -73,32 +95,45 @@ function generateRoomId() {
   return Array.from({ length: 8 }, () => chars[Math.floor(Math.random() * chars.length)]).join("");
 }
 
+// ─────────────────────────────────────────────────────
+// JOIN ROOM — FIXED with proper fallback for desktop
+// ─────────────────────────────────────────────────────
 async function joinRoom() {
   myName = document.getElementById("nameInput").value.trim() || "Guest";
   myRoom = document.getElementById("roomInput").value.trim().toUpperCase();
   if (!myRoom) { showToast("⚠ Please enter a Room ID"); return; }
 
-  // Switch screens
+  // Switch screens first
   lobbyScreen.classList.remove("active");
   roomScreen.classList.add("active");
   roomLabel.textContent = `Room: ${myRoom}`;
 
+  // Try video+audio first, fall back to audio only, then empty stream
   try {
-    localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+    localStream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: { echoCancellation: true, noiseSuppression: true }
+    });
   } catch (err) {
-    showToast("⚠ Could not access camera/mic. Check permissions.");
-    console.error(err);
-    localStream = new MediaStream(); // empty stream so app keeps working
+    console.warn("Video+audio failed, trying audio only:", err.name, err.message);
+    try {
+      localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      showToast("⚠ Camera not available — audio only");
+    } catch (err2) {
+      console.warn("Audio also failed:", err2.name, err2.message);
+      showToast("⚠ No camera or mic. Check browser permissions.");
+      localStream = new MediaStream();
+    }
   }
 
-  // Add local tile
+  // Add local video tile
   addVideoTile("local", localStream, `${myName} (You)`, true);
 
   // Connect to signaling server
   socket = io(SIGNALING_SERVER, { transports: ["websocket"] });
   setupSocketListeners();
 
-  // Start timer
+  // Start call timer
   callStartTime = Date.now();
   timerInterval = setInterval(updateTimer, 1000);
 }
@@ -115,13 +150,13 @@ function setupSocketListeners() {
   socket.on("room-users", async ({ users }) => {
     for (const user of users) {
       if (user.id !== socket.id) {
-        await createPeerConnection(user.id, user.name, true); // initiator
+        await createPeerConnection(user.id, user.name, true);
       }
     }
     updateParticipantCount();
   });
 
-  // New user joined → they will initiate, we just wait for offer
+  // New user joined
   socket.on("user-joined", ({ id, name }) => {
     showSystemMsg(`${name} joined`);
     updateParticipantCount();
@@ -168,6 +203,15 @@ function setupSocketListeners() {
       chatBadge.classList.remove("hidden");
     }
   });
+
+  // Screen share notifications
+  socket.on("screen-share-started", ({ name }) => {
+    showToast(`🖥 ${name} is sharing their screen`);
+  });
+
+  socket.on("screen-share-stopped", ({ name }) => {
+    showToast(`🖥 ${name} stopped sharing`);
+  });
 }
 
 // ─────────────────────────────────────────────────────
@@ -192,12 +236,13 @@ async function createPeerConnection(peerId, peerName, isInitiator) {
   // When we receive remote tracks
   pc.ontrack = (event) => {
     const [remoteStream] = event.streams;
-    if (document.getElementById(`tile-${peerId}`)) return; // already added
+    if (document.getElementById(`tile-${peerId}`)) return;
     addVideoTile(peerId, remoteStream, peerName, false);
   };
 
-  // Connection state
+  // Connection state changes
   pc.onconnectionstatechange = () => {
+    console.log(`Peer ${peerId} connection state:`, pc.connectionState);
     if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
       removePeer(peerId);
     }
@@ -234,7 +279,7 @@ function addVideoTile(id, stream, label, isLocal) {
   const video = document.createElement("video");
   video.autoplay = true;
   video.playsInline = true;
-  if (isLocal) video.muted = true; // prevent echo
+  if (isLocal) video.muted = true;
   video.srcObject = stream;
 
   const nameTag = document.createElement("div");
@@ -274,13 +319,11 @@ document.getElementById("btnMic").addEventListener("click", () => {
   localStream.getAudioTracks().forEach(t => (t.enabled = isMicOn));
   toggleActiveState("btnMic", isMicOn);
   showToast(isMicOn ? "🎙 Mic on" : "🔇 Mic off");
-
-  // Notify peers about mute status
   socket?.emit("mute-status", { room: myRoom, muted: !isMicOn });
 });
 
 // Toggle Camera
-document.getElementById("btnCam").addEventListener("click", async () => {
+document.getElementById("btnCam").addEventListener("click", () => {
   if (!localStream) return;
   isCamOn = !isCamOn;
   localStream.getVideoTracks().forEach(t => (t.enabled = isCamOn));
@@ -290,31 +333,53 @@ document.getElementById("btnCam").addEventListener("click", async () => {
   showToast(isCamOn ? "📹 Camera on" : "📷 Camera off");
 });
 
-// Screen Share
+// ─────────────────────────────────────────────────────
+// SCREEN SHARE — FIXED VERSION
+// Properly replaces track in ALL peer connections
+// ─────────────────────────────────────────────────────
 document.getElementById("btnScreen").addEventListener("click", async () => {
   if (!isSharingScreen) {
     try {
-      screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+      screenStream = await navigator.mediaDevices.getDisplayMedia({
+        video: { cursor: "always" },
+        audio: false
+      });
+
       const screenTrack = screenStream.getVideoTracks()[0];
 
-      // Replace video track in all peer connections
-      for (const peerId in peers) {
-        const sender = peers[peerId].pc.getSenders().find(s => s.track?.kind === "video");
-        if (sender) sender.replaceTrack(screenTrack);
-      }
+      // Replace video track in ALL existing peer connections
+      const replacePromises = Object.keys(peers).map(async (peerId) => {
+        const pc = peers[peerId].pc;
+        const senders = pc.getSenders();
+        const videoSender = senders.find(s => s.track && s.track.kind === "video");
+        if (videoSender) {
+          await videoSender.replaceTrack(screenTrack);
+        } else {
+          pc.addTrack(screenTrack, screenStream);
+        }
+      });
 
-      // Show screen in local tile
+      await Promise.all(replacePromises);
+
+      // Update local preview to show screen
       const localVideo = document.querySelector("#tile-local video");
       if (localVideo) localVideo.srcObject = screenStream;
 
+      // Notify all peers
+      socket.emit("screen-share-started", { room: myRoom, name: myName });
+
       isSharingScreen = true;
-      toggleActiveState("btnScreen", true);
+      document.getElementById("btnScreen").classList.add("active");
       showToast("🖥 Screen sharing started");
 
-      // When user stops via browser UI
-      screenTrack.onended = () => stopScreenShare();
+      // Handle browser's built-in stop button
+      screenTrack.addEventListener("ended", () => stopScreenShare());
+
     } catch (err) {
-      showToast("⚠ Screen share cancelled or not supported");
+      if (err.name !== "NotAllowedError") {
+        showToast("⚠ Screen share failed: " + err.message);
+        console.error("Screen share error:", err);
+      }
     }
   } else {
     stopScreenShare();
@@ -323,21 +388,35 @@ document.getElementById("btnScreen").addEventListener("click", async () => {
 
 async function stopScreenShare() {
   if (!isSharingScreen) return;
-  screenStream?.getTracks().forEach(t => t.stop());
 
-  // Restore camera track
-  const camTrack = localStream?.getVideoTracks()[0];
-  if (camTrack) {
-    for (const peerId in peers) {
-      const sender = peers[peerId].pc.getSenders().find(s => s.track?.kind === "video");
-      if (sender) sender.replaceTrack(camTrack);
-    }
-    const localVideo = document.querySelector("#tile-local video");
-    if (localVideo) localVideo.srcObject = localStream;
+  if (screenStream) {
+    screenStream.getTracks().forEach(t => t.stop());
+    screenStream = null;
   }
 
+  // Restore camera track in all peer connections
+  const camTrack = localStream?.getVideoTracks()[0];
+
+  if (camTrack) {
+    const restorePromises = Object.keys(peers).map(async (peerId) => {
+      const pc = peers[peerId].pc;
+      const senders = pc.getSenders();
+      const videoSender = senders.find(s => s.track && s.track.kind === "video");
+      if (videoSender) {
+        await videoSender.replaceTrack(camTrack);
+      }
+    });
+    await Promise.all(restorePromises);
+  }
+
+  // Restore local preview to camera
+  const localVideo = document.querySelector("#tile-local video");
+  if (localVideo) localVideo.srcObject = localStream;
+
+  socket.emit("screen-share-stopped", { room: myRoom, name: myName });
+
   isSharingScreen = false;
-  toggleActiveState("btnScreen", false);
+  document.getElementById("btnScreen").classList.remove("active");
   showToast("🖥 Screen share stopped");
 }
 
@@ -345,33 +424,34 @@ async function stopScreenShare() {
 document.getElementById("btnLeave").addEventListener("click", leaveRoom);
 
 function leaveRoom() {
-  // Stop all media
   localStream?.getTracks().forEach(t => t.stop());
   screenStream?.getTracks().forEach(t => t.stop());
 
-  // Close all peer connections
   for (const id in peers) peers[id].pc.close();
 
-  // Disconnect socket
   socket?.disconnect();
-
-  // Clear timer
   clearInterval(timerInterval);
 
-  // Reset state
-  localStream = null; screenStream = null;
-  isMicOn = true; isCamOn = true; isSharingScreen = false;
+  localStream = null;
+  screenStream = null;
+  isMicOn = true;
+  isCamOn = true;
+  isSharingScreen = false;
   Object.keys(peers).forEach(k => delete peers[k]);
 
-  // Clear video grid
   videoGrid.innerHTML = "";
+  chatMessages.innerHTML = "";
+  unreadMessages = 0;
+  chatBadge.classList.add("hidden");
+  chatPanel.classList.add("hidden");
 
-  // Go back to lobby
   roomScreen.classList.remove("active");
   lobbyScreen.classList.add("active");
 }
 
-// Chat
+// ─────────────────────────────────────────────────────
+// CHAT
+// ─────────────────────────────────────────────────────
 document.getElementById("btnChat").addEventListener("click", () => {
   chatPanel.classList.toggle("hidden");
   if (!chatPanel.classList.contains("hidden")) {
@@ -380,9 +460,11 @@ document.getElementById("btnChat").addEventListener("click", () => {
     chatInput.focus();
   }
 });
+
 document.getElementById("closeChat").addEventListener("click", () => {
   chatPanel.classList.add("hidden");
 });
+
 document.getElementById("sendMsg").addEventListener("click", sendChatMessage);
 chatInput.addEventListener("keydown", e => {
   if (e.key === "Enter") sendChatMessage();
@@ -399,7 +481,7 @@ function sendChatMessage() {
 function appendChatMsg(name, text, isSelf) {
   const div = document.createElement("div");
   div.className = `chat-msg${isSelf ? " self" : ""}`;
-  div.innerHTML = `<span class="msg-sender">${name}</span>
+  div.innerHTML = `<span class="msg-sender">${escapeHtml(name)}</span>
                    <div class="msg-bubble">${escapeHtml(text)}</div>`;
   chatMessages.appendChild(div);
   chatMessages.scrollTop = chatMessages.scrollHeight;
@@ -433,7 +515,11 @@ function updateTimer() {
 }
 
 function escapeHtml(str) {
-  return str.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 function showToast(msg) {
