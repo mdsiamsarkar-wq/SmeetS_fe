@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>SmeetS — Video Calls</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+  <!-- ═══════════════════════════════════════════ LOBBY ═══ -->
+  <div id="lobby" class="screen active">
+    <div class="lobby-bg">
+      <div class="blob blob-1"></div>
+      <div class="blob blob-2"></div>
+      <div class="blob blob-3"></div>
+    </div>
+    <div class="lobby-card">
+      <div class="logo">
+        <span class="logo-icon">⬡</span>
+        <span class="logo-text">SmeetS</span>
+      </div>
+      <p class="tagline">Crystal-clear calls. Zero cost.</p>
+
+      <div class="input-group">
+        <label>Your Name</label>
+        <input id="nameInput" type="text" placeholder="e.g. Alex" autocomplete="off"/>
+      </div>
+      <div class="input-group">
+        <label>Room ID</label>
+        <div class="room-row">
+          <input id="roomInput" type="text" placeholder="Enter or generate a room ID" autocomplete="off"/>
+          <button id="genBtn" class="icon-btn" title="Generate random room">⟳</button>
+        </div>
+      </div>
+
+      <button id="joinBtn" class="join-btn">Join Room →</button>
+
+      <div class="lobby-features">
+        <span>📹 Video</span>
+        <span>🎙 Audio</span>
+        <span>🖥 Screen Share</span>
+        <span>💬 Chat</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════ ROOM ════ -->
+  <div id="room" class="screen">
+
+    <!-- Top bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="logo-icon">⬡</span>
+        <span id="roomLabel" class="room-badge"></span>
+      </div>
+      <div class="topbar-center">
+        <span id="callTimer" class="call-timer">00:00</span>
+      </div>
+      <div class="topbar-right">
+        <span id="participantCount" class="peer-count">1 participant</span>
+      </div>
+    </header>
+
+    <!-- Video grid -->
+    <main class="video-area" id="videoGrid">
+      <!-- local video injected here by JS -->
+    </main>
+
+    <!-- Control bar -->
+    <footer class="controls">
+      <button id="btnMic"    class="ctrl-btn active" title="Toggle Mic">
+        <span class="ctrl-icon">🎙</span>
+        <span class="ctrl-label">Mute</span>
+      </button>
+      <button id="btnCam"    class="ctrl-btn active" title="Toggle Camera">
+        <span class="ctrl-icon">📹</span>
+        <span class="ctrl-label">Camera</span>
+      </button>
+      <button id="btnScreen" class="ctrl-btn" title="Share Screen">
+        <span class="ctrl-icon">🖥</span>
+        <span class="ctrl-label">Share</span>
+      </button>
+      <button id="btnChat"   class="ctrl-btn" title="Open Chat">
+        <span class="ctrl-icon">💬</span>
+        <span class="ctrl-label">Chat</span>
+        <span id="chatBadge" class="badge hidden">0</span>
+      </button>
+      <button id="btnLeave"  class="ctrl-btn danger" title="Leave Call">
+        <span class="ctrl-icon">📵</span>
+        <span class="ctrl-label">Leave</span>
+      </button>
+    </footer>
+
+    <!-- Chat panel -->
+    <aside id="chatPanel" class="chat-panel hidden">
+      <div class="chat-header">
+        <span>Group Chat</span>
+        <button id="closeChat" class="close-btn">✕</button>
+      </div>
+      <div id="chatMessages" class="chat-messages"></div>
+      <div class="chat-input-row">
+        <input id="chatInput" type="text" placeholder="Type a message…" autocomplete="off"/>
+        <button id="sendMsg" class="send-btn">↑</button>
+      </div>
+    </aside>
+
+  </div>
+
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  <script src="script.js"></script>
+</body>
+</html>
