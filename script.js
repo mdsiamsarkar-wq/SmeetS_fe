@@ -11,7 +11,7 @@
 const SIGNALING_SERVER =
   window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
     ? "http://localhost:3000"
-    : "https://YOUR_RENDER_APP.onrender.com"; // <── replace after deploy
+    : "https://smeets-be.onrender.com/"; // <── replace after deploy
 
 // STUN servers (free Google STUN for NAT traversal)
 const ICE_SERVERS = {
